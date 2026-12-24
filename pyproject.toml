@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wNetCDF2DSSAT"
+version = "2.0.0.dev0"
+description = "Convert gridded NetCDF weather data to DSSAT with offline ETOPO 2022 elevations"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = ["cftime", "geopandas", "h5netcdf", "h5py", "matplotlib", "netCDF4", "numpy", "pandas", "pyproj", "pyshp", "python-cmethods", "scipy", "shapely", "tqdm", "xarray"]
+
+[tool.setuptools.packages.find]
+include = ["wNetCDF2DSSAT"]
+namespaces = false
+
+[tool.setuptools.package-data]
+wNetCDF2DSSAT = ["topology/licenses/*", "topology/etopo2022/*.json", "topology/etopo2022/*.md", "topology/etopo2022/tiles/*/*.npz"]
