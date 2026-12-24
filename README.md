@@ -2,7 +2,7 @@
 
 A Python library for converting daily gridded NetCDF climate data into DSSAT ASCII weather (WTH) files. The converter supports geographic and projected grids, native climate calendars, optional bias correction, station-level parallel processing and weather quality control.
 
-**Development version:** 2.0.0.dev0, preparing v2.0.0.
+**Version:** 2.0.0.
 
 ## Online weather data service
 
@@ -16,7 +16,7 @@ Python 3.10 or later. Python 3.12 was used for validation. From a local source c
 python -m pip install .
 ```
 
-The bundled global ETOPO 2022 elevation database is available immediately after installation. No additional elevation or shoreline download is required for conversion. Climate NetCDF and optional reanalysis inputs are supplied by the user. The GitHub installation command will be verified after publication.
+The bundled global ETOPO 2022 elevation database is available immediately after installation. No additional elevation or shoreline download is required for conversion. Climate NetCDF and optional reanalysis inputs are supplied by the user. To install this version from GitHub once the tag is published, run `python -m pip install git+https://github.com/RU-CORE-LAB/wNetCDF2DSSAT.git@v2.0.0`.
 
 ## Input data
 

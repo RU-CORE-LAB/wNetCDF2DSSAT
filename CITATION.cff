@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use wNetCDF2DSSAT, please cite this software and the associated data sources."
 title: wNetCDF2DSSAT
 type: software
-version: 2.0.0.dev0
+version: 2.0.0
 authors:
   - family-names: Santisirisomboon
     given-names: J.

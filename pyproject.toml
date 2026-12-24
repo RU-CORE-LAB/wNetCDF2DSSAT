@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wNetCDF2DSSAT"
-version = "2.0.0.dev0"
+version = "2.0.0"
 description = "Convert gridded NetCDF weather data to DSSAT with offline ETOPO 2022 elevations"
 readme = "README.md"
 requires-python = ">=3.10"
