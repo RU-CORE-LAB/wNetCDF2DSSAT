@@ -1,0 +1,9 @@
+include README.md LICENSE CHANGELOG.md CITATION.cff
+recursive-include docs *.md
+recursive-include examples *.py *.md
+recursive-include tests *.py
+recursive-include tools *.py
+recursive-include wNetCDF2DSSAT/topology *.npz *.json *.md *.TXT COPYING.*
+global-exclude *.pyc
+prune build
+prune dist

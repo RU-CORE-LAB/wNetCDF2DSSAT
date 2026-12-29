@@ -1,35 +1,34 @@
-# ::::::::::::::::::::::::::::::::::::::::::::::::::::::::
-# Start up @ Aug 2022
-# _wNetCDF2DSSAT.py Version 1.4
-# Written by Nick Ratchanan (RU-CORE).
-# ::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+# ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+# wNetCDF2DSSAT  |  convert.py
+# Purpose    : Convert daily NetCDF to DSSAT WTH, reference polygons and TAV/TAMP.
+# How to use : from wNetCDF2DSSAT.convert import WTH
+#              ncObj = WTH()  # See examples/phase2.py for the complete call.
+#
+# Developers: J. Santisirisomboon, J. Santisirisomboon, R. Srisawadwong, W. Wongsaree, D. Setsirichok.
+# Written By: Ratchanan Srisawadwong (ratchanan.s@rumail.ru.ac.th), Ramkhamhaeng University Center of Regional Climate Change and Renewable Energy, Bangkok, Thailand.
+# ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
 
-from datetime import datetime, date ,timedelta
 import cftime
-from operator import index
+from . import (calendar_utils as _calendar_utils, shapefile_utils as _shapefile_utils,
+               bias_correction as _bias_correction, coordinates as _coordinates)
 import xarray as xr
 import numpy  as np
 import pandas as pd
-import os, shutil
+import os
 from os import path
-import glob
 from tqdm import tqdm
-from time import process_time
-import inspect
 import math
 from matplotlib import pyplot as plt
-import shapefile as shp
-import geopandas as gpd
-from shapely.geometry import Polygon
-import warnings
-from cmethods import adjust
-warnings.simplefilter('ignore')
+
 
 ### CLASS :: Initial Global variables and Method
 class mainDefind:
     # initial variabled
     def __init__(self):
         self.GB_input_path                = ""
+        self.GB_projection                = None
+        self.GB_calendar                  = None
+        self.qc_report                    = []
         
         self.GB_output_path               = ""
         self.GB_climate_variable_name     = {}
@@ -107,32 +106,25 @@ class mainDefind:
         return nco.to_dataframe()               # xarray open_dataset to dataframe
 
     def convert_unit(self,v,data):
-        MJ       = 0.0864           # 3hr : 3*60*60/10^6 for radiation ::: 0.0864
-        K        = 273.15           # Kelvin (1 celsius)
-        Pr_daily = 60*60*24         # daily precipitation (kg m-2 s-1 to mm)
-        km_day   = 86.4
-        Kilo    = 1000
-        percent  = 100
-        
-        v = list(self.GB_climate_variable_name.values()).index(v)
-        v = list(self.GB_climate_variable_name.keys())[v]
-        unit ={
-                'rain'  : data * Pr_daily,      
-                'tmean' : data - K,     
-                'tmax'  : data - K,       
-                'tmin'  : data - K,
-                'rad'   : data * MJ,
-                'wind'  : data,     # * km_day,
-                'pa'    : data / Kilo,
-                'rh'    : data / percent
-            }
-        return unit.get(v, data)
-    
+        # K to C, kg m-2 s-1 to mm/day, W m-2 to MJ m-2/day.
+        names = self.GB_climate_variable_name
+        if v in (names["tmean"],names["tmin"],names["tmax"]):
+            return data - 273.15
+        if v == names["rain"]:
+            return data * 86400
+        if v == names["rad"]:
+            return data * 0.0864
+        if v == names["rh"]:
+            return data / 100
+        if v == names.get("pa"):
+            return data / 1000
+        return data
+
     def _mkdir(self,dir):
         try: 
             os.makedirs(dir, exist_ok=True) 
         except OSError as error: 
-            pass 
+            raise
 
     def print_attrs(title, attrs):
         print(f"\n{title}:")
@@ -144,14 +136,14 @@ class mainDefind:
         var_name = nco.data_vars
         dimen = nco.coords
         #xr.set_options(display_width=1000, display_expand_data=True)
-        # แสดงข้อมูลทั้งหมดของ Dataset
+        # ???????????????????? Dataset
         #print(nco)
         print (dimen)
         print (var_name)
         
         #print(nco.attrs)
         
-        # แสดง attributes ของตัวแปรแต่ละตัว
+        # ???? attributes ?????????????????
         for var_name in nco.data_vars:
             print(f"\nAttributes of variable '{var_name}':")
             print(nco[var_name].attrs)
@@ -165,754 +157,12 @@ class mainDefind:
         #data.plot(kind = 'scatter', x = 'xlon', y = 'xlat')
         plt.show()
         
-    def polygons_from_custom_xy_string(df_column):
-    
-        def chunks(lst, n):
-            for i in range(0, len(lst), n):
-                yield lst[i:i + n]
-        
-        def xy_list_from_string(s):
-            # 'x y x y ...' -> [[x, y], [x, y], ...]
-            return list(chunks([float(i) for i in s.split()], 2))
-        
-        def poly(s):
-            """ returns shapely polygon from point list"""
-            ps = xy_list_from_string(s)
-            return Polygon([[p[0], p[1]] for p in ps])
+    polygons_from_custom_xy_string = _shapefile_utils.polygons_from_custom_xy_string
 
-        polygons = [poly(r) for r in df_column]
-
-        return polygons
-    
-### CLASS :: Check data source       
 class getFileProcess(mainDefind):
-    def __init__(self):
-        mainDefind.__init__(self)
-            
-    def convert_to_dt(x):
-        return datetime.strptime(str(x), '%Y-%m-%d %H:%M:%S')   
-        
-    def get_file_list(self,sYR,eYR):
-        #self.GB_input_path
-        self.GB_list_file_process = pd.DataFrame()
-        for var_name in self.GB_climate_variable_name.values():
-            print(f"get file {var_name}")
-            glob_arg        = self.GB_input_path + "/" + var_name + "/"
-            lfile = getFileProcess.get_files_sorted_by_date_range(self,glob_arg, sYR, eYR, var_name,False)
-                     
-            df = pd.DataFrame(lfile, columns=[var_name, 'year', 'month'])
-            df = df[['year', 'month',var_name]]
-            
-            if(len(self.GB_list_file_process) == 0 ):
-                self.GB_list_file_process = df
-            else:
-                self.GB_list_file_process = pd.merge(self.GB_list_file_process, df, on=['year', 'month'], how='outer')
-        #print(self.GB_list_file_process)
-            if ((self.GB_OBS_bias_status == True) and (self.GB_experiment == "historical")):
-                obs_var = ""
-                if( var_name == self.GB_climate_variable_name['rain']):
-                    obs_var = self.GB_OBS_variables_name['pr']
-                elif( var_name == self.GB_climate_variable_name['tmean']):
-                    obs_var = self.GB_OBS_variables_name['tas']
-                elif( var_name == self.GB_climate_variable_name['tmax']):
-                    obs_var = self.GB_OBS_variables_name['tmax']
-                elif( var_name == self.GB_climate_variable_name['tmin']):
-                    obs_var = self.GB_OBS_variables_name['tmin']
-                else:
-                    obs_var = ""
-    
-                if (obs_var !=""):
-                    for in_filename, in_year, in_month in lfile:
-                        rcm_ = xr.open_dataset(f"input_preprocess/{var_name}/{in_filename}")
-                        
-                        formatted_month = f"{in_month:02d}"
-                        
-                        obs_path = self.GB_OBS_path + obs_var
-                        obs_file = os.path.join(obs_path, f"{obs_var}_{in_year}_{formatted_month}.nc")
-                        obs_lat = self.GB_OBS_coordinates_name['lat']
-                        obs_lon = self.GB_OBS_coordinates_name['lon']
-                        rcm_lat_name = self.GB_climate_coordinates_name["lat"]
-                        rcm_lon_name = self.GB_climate_coordinates_name["lon"]
-                        #print(obs_file)
-                        try:
-                            obs_data = xr.open_dataset(obs_file)
-                            
-                            obs_data = obs_data.rename({obs_lat: rcm_lat_name, obs_lon: rcm_lon_name, obs_var: obs_var})
-                            data_interpolated = obs_data[obs_var].interp(lat=rcm_[rcm_lat_name], lon=rcm_[rcm_lon_name])
-    
-                            if(var_name == "pr"):
-                                data_obs = ((data_interpolated*1000)/86400).resample(time='D').sum()
-                            else:
-                                data_obs = ((data_interpolated)).resample(time='D').mean()
-                            
-                            new_obs_file = xr.Dataset({
-                                rcm_lat_name: rcm_[rcm_lat_name],
-                                rcm_lon_name: rcm_[rcm_lon_name],
-                                #'time' : rcm_[self.GB_climate_coordinates_name["time"]],
-                                var_name: data_obs
-                            })
-                            
-                            file_to = f"input_preprocess/obs/{var_name}"
-                            self._mkdir(file_to)
-                            new_obs_file.to_netcdf(f"{file_to}/OBS_{var_name}_{in_year}_{formatted_month}.nc")
-        
-                        except Exception as e:
-                            print(f"Error processing {obs_file}: {e}")
-                            
-                        rcm_.close()
-                        obs_data.close()
-        self.display(self.GB_list_file_process)
-        
-    def crop_dromain_to_ncfile(self, rcm, filename, var_name):
-        bounds = tuple(self.GB_lonlatbox.values())
-        if all(value is None for value in bounds):
-            rcm_cropped = rcm
-        else:
-            if any(value is None for value in bounds):
-                raise ValueError("Domain bounds must all be specified")
-            lat1, lat2, lon1, lon2 = bounds
-            lat_name = self.GB_climate_coordinates_name["lat"]
-            lon_name = self.GB_climate_coordinates_name["lon"]
-            lat_mask = (rcm[lat_name] >= lat1) & (rcm[lat_name] <= lat2)
-            lon_mask = (rcm[lon_name] >= lon1) & (rcm[lon_name] <= lon2)
-            rcm_cropped = rcm.where(lat_mask & lon_mask, drop=True)
-            if not rcm_cropped.sizes.get("x", 1) or not rcm_cropped.sizes.get("y", 1):
-                raise ValueError("Selected domain has no grid cells")
-        encoding = {
-            "time": {
-                "units": "seconds since 1949-12-01T00:00:00+00:00",
-                "dtype": "float64"
-            }
-        }
-        tmp_path = f"input_preprocess/{var_name}"
-        self._mkdir(tmp_path)
-        rcm_cropped.to_netcdf(f"{tmp_path}/{filename}", encoding=encoding)
+    convert_to_dt = staticmethod(_calendar_utils.convert_to_dt)
 
-    def get_files_sorted_by_date_range(self, folder_path, start_year, end_year, keyword, re_get_file):
-      pattern = os.path.join(folder_path, '*.nc')
-      all_files = glob.glob(pattern)
-      
-      files_with_dates = []
-      
-      for f in all_files:
-          if keyword in os.path.basename(f):
-              try:
-                  ds = xr.open_dataset(f)  # open nc file to check the period.
-                  time = ds.time
-                  if len(time) > 0:
-                      # Handling different time formats
-                      first_time_value = time.values[0]
-                      
-                      # Check if the time value is a cftime object
-                      if isinstance(first_time_value, cftime.datetime):
-                          date = pd.to_datetime(first_time_value.strftime('%Y-%m-%d'))
-                      else:
-                          date = pd.to_datetime(first_time_value)
-                      
-                      year = date.year
-                      month = date.month
-                      
-                      if start_year <= year <= end_year:
-                          if re_get_file:
-                              file_name = f"{os.path.basename(f)}"
-                              files_with_dates.append((file_name, year, month))
-                          else:
-                              file_name = f"inp_{os.path.basename(f)}"
-                              getFileProcess.crop_dromain_to_ncfile(self, ds, file_name, keyword)
-                              files_with_dates.append((file_name, year, month))
-                              
-              except Exception as e:
-                  print(f"Error reading {f}: {e}")
-      
-      files_with_dates.sort(key=lambda x: (x[1], x[2]))
-      sorted_files = [(f[0], f[1], f[2]) for f in files_with_dates]
-      
-      # Generate the full date range for the specified years
-      full_date_range = pd.date_range(start=f'{start_year}-01', end=f'{end_year}-12', freq='MS')
-      
-      # Check for missing dates
-      actual_dates = set(pd.to_datetime([f'{year}-{month:02d}' for _, year, month in files_with_dates]))
-      missing_dates = set(full_date_range) - actual_dates
-      
-      if missing_dates:
-          raise FileNotFoundError(f"File not found. {folder_path} : {missing_dates}")
-      
-      return sorted_files
-    
-    # Create table path file
-    def get_file_list2(self,sYR,eYR):
-        head_name = ["year","month"] + list(self.GB_climate_variable_name.values())
-        self.GB_list_file_process = pd.DataFrame(columns=head_name, index=range(0))
-        
-        for loop_year in range(sYR,eYR):
-            
-            for var_name in self.GB_climate_variable_name.values():
-                glob_arg        = self.GB_input_path + "/" + var_name + "/" + var_name + "*" + str(loop_year) + "*.nc"
-                ls              = sorted(glob.glob(glob_arg))
-                
-                for strName in ls :
-                    list_file   = strName.replace("\\", "/")
-                    temp_open   = self.xnc_dataset(list_file,self.GB_dropvars).to_dataframe()
-                    
-                    # date_index  = temp_open.index.get_level_values(self.GB_climate_coordinates_name["time"])[0]
-                    date_index  = temp_open.index.get_level_values(self.GB_climate_coordinates_name["time"])[0]
-                    yy=0;mm=0
-                    if(isinstance(date_index, cftime._cftime.Datetime360Day)) :
-                        yy          = date_index.year
-                        mm          = date_index.month
-                    else :
-                        yy          = date_index.date().year
-                        mm          = date_index.date().month
-
-                    if (yy == loop_year) :
-                        d = pd.DataFrame(data={'year': [yy], 'month': [mm] , var_name : [list_file]})
-                    
-                        sel = self.GB_list_file_process.loc[(self.GB_list_file_process["year"] == yy) & (self.GB_list_file_process["month"] == mm)]
-                        if (len(sel) == 0):
-                            self.GB_list_file_process = pd.concat([self.GB_list_file_process,d], ignore_index=True)
-                        else:
-                            self.GB_list_file_process.loc[(self.GB_list_file_process["year"] == yy) & (self.GB_list_file_process["month"] == mm),[var_name]] = list_file  
-            
-                self.display("Dataset Year %s :%s/%s"%(var_name,np.amax(self.GB_list_file_process[['year']].to_numpy()), self.endYear))
-            
-            self.display(self.GB_list_file_process)
-            
-            getFileProcess.check_list_file_process(self,sYR,eYR)
-    
-    def check_list_file_process(self,sYR,eYR):
-        getFileProcess.select_list_file_process_year(self,sYR,eYR)
-        for var_name in self.GB_climate_variable_name.values():
-            get_nan_index = self.GB_list_file_process[self.GB_list_file_process[var_name].isnull()].index.values
-            if (len(get_nan_index > 0)):
-                for inx in get_nan_index :
-                    print ("file not found (%s): Year: %s - Month: %s "%(var_name, self.GB_list_file_process["year"][inx], self.GB_list_file_process["month"][inx]))
-
-    def select_list_file_process_year(self,sYR,eYR):
-        if(sYR == ""):
-            self.GB_list_file_process = self.GB_list_file_process
-        elif(eYR < sYR): 
-            print("Your input range year incorrect!!")
-        else:
-            if(eYR == ""):
-                eYR = sYR
-            YEAR = [*range(sYR,eYR+1)]
-            self.GB_list_file_process = self.GB_list_file_process[self.GB_list_file_process['year'].isin(YEAR)]
-
-class netcdf2dataframe(mainDefind):
-    def __init__(self):
-        mainDefind.__init__(self)
-
-    def bias_correction_run(self,fobs,fhist,fproj,clivar,adjust_method,N,kind):
-        obsh = xr.open_dataset(fobs)
-        simh = xr.open_dataset(fhist)
-        if(fhist == fproj):
-            simp = simh
-        else:
-            simp = xr.open_dataset(fproj)
-        
-        simh = simh.assign_coords(time=pd.DatetimeIndex(simh.time).normalize())
-        simp = simp.assign_coords(time=pd.DatetimeIndex(simp.time).normalize())
-    
-        if((adjust_method == "quantile_mapping") or (adjust_method == "quantile_delta_mapping")):
-            result = adjust(
-                method=adjust_method,
-                obs=obsh[clivar],
-                simh=simh[clivar],
-                simp=simp[clivar],
-                n_quantiles=N,
-                kind=kind
-            )
-        else:
-            N = f"time.{N}"
-            print(N)
-            result = adjust(
-                method=adjust_method,
-                obs=obsh[clivar],
-                simh=simh[clivar],
-                simp=simp[clivar],
-                group=f"{N}",
-                kind=kind
-            )
-        obsh.close()
-        simh.close()
-        simp.close()
-        return result
-        
-    
-    def bias_correction_prepare(self):
-        self._mkdir("input_preprocess/file_merge/")
-        #filtered_columns = [col for col in self.GB_list_file_process.columns if 'year' not in col and 'month' not in col]
-        #filtered_columns = ["pr","tasmax","tasmin"]
-
-        filtered_columns = [self.GB_climate_variable_name["rain"],
-                            self.GB_climate_variable_name["tmean"],  
-                            self.GB_climate_variable_name["tmax"],
-                            self.GB_climate_variable_name["tmin"] ]
-        for clivar in filtered_columns:
-            filenames =  f"input_preprocess/{clivar}/" + self.GB_list_file_process[clivar]
-            
-            ds = xr.open_mfdataset(filenames, combine='by_coords')
-            sc = self.GB_model_detail["scenario"]
-            output_path = f'input_preprocess/file_merge/rcm_{clivar}_{sc}.nc'
-            ds.to_netcdf(output_path)
-            ds.close()
-
-            if(self.GB_experiment == "historical"):
-                obs_var = clivar
-                # OBS_{obs_var}_{in_year}_{formatted_month}.nc
-                obs_path = f"input_preprocess/obs/{obs_var}/"
-                pattern = os.path.join(obs_path, '*.nc')
-                all_files = glob.glob(pattern)
-    
-                ds = xr.open_mfdataset(all_files, combine='by_coords')
-                output_path = f'input_preprocess/file_merge/obs_{obs_var}.nc'
-                ds.to_netcdf(output_path)
-                ds.close()
-            
-            sc = self.GB_model_detail["scenario"]
-
-            
-            folder_path = f"input_preprocess/{clivar}/"
-
-            try:
-                # Remove the folder and all its contents
-                shutil.rmtree(folder_path)
-                #print(f"Folder '{folder_path}' and all its contents have been removed.")
-            except Exception as e:
-                print(f"Error: {e}")
-
-    def split_netcdf_by_year_month(input_file, output_folder,clivar):
-       
-        ds = xr.open_dataset(input_file)
-        
-        
-        if 'time' not in ds:
-            raise ValueError("The dataset does not contain a 'time' coordinate.")
-        
-        
-        ds['time'] = pd.to_datetime(ds['time'].values)
-        
-       
-        time_series = pd.Series(ds['time'].values)
-        
-        
-        years = time_series.dt.year.unique()
-        months = time_series.dt.month.unique()
-        
-        
-        if not os.path.exists(f"{output_folder}/{clivar}/"):
-            os.makedirs(f"{output_folder}/{clivar}/")
-        
-       
-        for year in years:
-            for month in range(1, 13):  # เดือน 1 ถึง 12
-               
-                time_mask = (ds['time'].dt.year == year) & (ds['time'].dt.month == month)
-                
-                if time_mask.any():  # ตรวจสอบว่ามีข้อมูลหรือไม่
-                    
-                    ds_subset = ds.sel(time=time_mask)
-                    
-                    
-                    output_file = os.path.join(f"{output_folder}/{clivar}/", f"{clivar}_{year}_{month:02d}.nc")
-                    
-                    
-                    ds_subset.to_netcdf(output_file)
-                    #print(f"Saved {output_file}")       
-            
-            #f_obs  = f_obs
-    def dataframe_format(self):
-        
-        if self.GB_OBS_bias_status == True:
-            print("Bias Correction !!")
-            netcdf2dataframe.bias_correction_prepare(self)
-            filtered_columns = [self.GB_climate_variable_name["rain"],
-                            self.GB_climate_variable_name["tmean"],  
-                            self.GB_climate_variable_name["tmax"],
-                            self.GB_climate_variable_name["tmin"]]
-
-            
-            for clivar in filtered_columns:
-                #clivar = "pr"
-                fobs  = f'input_preprocess/file_merge/obs_{clivar}.nc'
-                fhist = f'input_preprocess/file_merge/rcm_{clivar}_historical.nc'
-
-                
-                if(self.GB_experiment == "historical"):
-                    fproj = f'input_preprocess/file_merge/rcm_{clivar}_historical.nc'
-                else:
-                    sc = self.GB_model_detail["scenario"]
-                    fproj = f'input_preprocess/file_merge/rcm_{clivar}_{sc}.nc'
-
-                
-                adjust_method = self.GB_OBS_bias_option['bias_method']
-                N = self.GB_OBS_bias_option['n_quantiles']
-                kind = self.GB_OBS_bias_option['kind']
-                
-                if((adjust_method == "quantile_mapping") or (adjust_method == "quantile_delta_mapping")):
-                    N = self.GB_OBS_bias_option['n_quantiles']
-                else:
-                    N = self.GB_OBS_bias_option['group']
-                    
-                data_bias = netcdf2dataframe.bias_correction_run(self,fobs,fhist,fproj,clivar,adjust_method,N,kind)
-                
-                output_path = f'input_preprocess/bias_{clivar}_historical.nc'
-                data_bias.to_netcdf(output_path)
-                data_bias.close()
-                input_file = output_path
-                output_folder = f'input_preprocess/'
-                netcdf2dataframe.split_netcdf_by_year_month(input_file, output_folder,clivar)
-            self.GB_list_file_process = pd.DataFrame()
-            
-            for var_name in self.GB_climate_variable_name.values():
-                print(f"get file {var_name}")
-                glob_arg        = "input_preprocess/" + var_name + "/"
-                sYR = self.startYear
-                eYR = self.endYear
-                lfile = getFileProcess.get_files_sorted_by_date_range(self,glob_arg, sYR, eYR, var_name,True)
-                
-                df = pd.DataFrame(lfile, columns=[var_name, 'year', 'month'])
-                df = df[['year', 'month',var_name]]
-                if(len(self.GB_list_file_process) == 0 ):
-                    self.GB_list_file_process = df
-                else:
-                    self.GB_list_file_process = pd.merge(self.GB_list_file_process, df, on=['year', 'month'], how='outer')
-            self.display(self.GB_list_file_process)
-            netcdf2dataframe.query_data2dataframe(self)
-        else:
-            netcdf2dataframe.query_data2dataframe(self)
-        
-        # Insert TAV and TAMP
-        if (self.experiment_process == "historical" and self.time_in_file == False) :
-            Pout = self.GB_model_detail['scenario'] +"_"+str(self.startYear)+"-"+str(self.endYear)+"/"
-            folder = self.GB_output_path + Pout
-            nYear       = self.endYear - self.startYear + 1
-            nYear_str   = "%02d" %(nYear)
-            start_year  = str(self.startYear)[2:4]
-            self.display(" -- Insert TAV and TAMP")
-            
-            table_t = { "INSI" : self.TAV.keys(), "TAV" : self.TAV.values(), "TAMP":self.TAMP.values()}
-            df =  pd.DataFrame(table_t)
-            df["TAV"] = [ float(x)/nYear  for x in df["TAV"] ]
-            df["TAMP"] = [ float(x)/nYear  for x in df["TAMP"] ]
-            #print(df)
-
-            df.to_csv(self.GB_output_path + self.experiment_process+"_TAV_table.csv")
-
-            for k in self.TAV.keys():
-                filename = folder + k + start_year + nYear_str+".WTH"
-                tav = str(round(float(self.TAV[k]) / nYear,1))
-                amp = str(round(float(self.TAMP[k]) / nYear,1))
-                netcdf2dataframe.find_and_replace_T(self,filename,tav,amp)
-
-        self.display("Job done.")
-
-    def find_and_replace_T(self,f,tav,amp):
-        with open(f,'r') as file:
-            filedata = file.read()
-
-        filedata = filedata.replace('tav?',tav)
-        filedata = filedata.replace('amp?',amp)
-
-        with open(f,'w') as file:
-            file.write(filedata)
-    #def query_data2dataframe2(self):
-   #     pass:
-        
-    def query_data2dataframe(self):
-        self.GB_input_path = "input_preprocess"
-        self.local_data_set = list()                                 # Clean temp data_set
-        control_false   = [(False)]        # 1 Jan xxxx (Start file process) (T|F) follow position $(var_name)
-        control_true    = [(True)]
-        for i in range (1,len(self.GB_climate_variable_name)):
-            control_false.append(False)
-            control_true.append(True)
-
-        control_true        = tuple(control_true)
-        control_false       = tuple(control_false)
-        control_first_day   = control_false
-        control_next_month  = control_first_day        # for checking next month
-        control_end_year    = control_first_day        # for end of year
-
-        last_month  = ""
-        for index, row in (self.GB_list_file_process.iterrows()):
-            for idx,var_name in enumerate(self.GB_climate_variable_name.values()):
-                var_path        = var_name
-                df_DATASET = self.xnc_dataset(f"{self.GB_input_path}/{var_name}/{row[var_path]}",self.GB_dropvars)             # xr.open_dataset(row[var_path],drop_variables=self.dropvars)
-                #print(df_DATASET)
-                temp_df = self.xnc_to_dataframe(df_DATASET)                               # self.GB_DATASET.to_dataframe()
-
-                if (control_first_day[idx] == False) :
-                    chk_pass                    = netcdf2dataframe.check_1_jan(self,df_DATASET)
-                    list_control_first_day      = list(control_first_day)
-                    list_control_first_day[idx] = chk_pass
-                    control_first_day           = tuple(list_control_first_day)
-                    if (chk_pass):
-                        self.local_data_set.append(temp_df)
-                        if(isinstance(temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0], cftime._cftime.Datetime360Day)) :
-                            last_month = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].month
-                            self.display("load dataset [%s]: %s/%s"%(var_name,temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].year,self.endYear))
-                        else:
-                            last_month = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().month
-                            self.display("load dataset [%s]: %s/%s"%(var_name,temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().year,self.endYear))
-                    else:
-                        raise FileNotFoundError("Please Files in directory : %s" %(row[var_path]))
-                        
-                    if(control_first_day == control_true):
-                        self.GB_dataset_1y  = netcdf2dataframe.merge_df(self, self.local_data_set)
-
-                        self.local_data_set = list()
-                else:
-                    if(isinstance(temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0], cftime._cftime.Datetime360Day)) :
-                        temp_month  = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].month
-                    else:
-                        temp_month  = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().month
-                    # Check next month
-                    if last_month == temp_month - 1:
-                        #print(temp_df)
-                        self.local_data_set.append(temp_df)
-                        #self.display("load dataset [%s]: %s/%s"%(var_name,temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().year,temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().month))
-                        list_control_next_month         = list(control_next_month)
-                        list_control_next_month[idx]    = True
-                        control_next_month              = tuple(list_control_next_month)
-                        # Check next month
-                        if(control_next_month == control_true):
-                            last_month          = temp_month
-                            control_next_month  = control_false #(False,False,False,False,False,False,False,False)
-                            #self.display("load dataset [%s]: %s/%s"%(var_name,temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().year,temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().month))
-                            #self.dataset = self.dataset.append(self.merge_df(),sort=False)
-                            self.GB_dataset_1y  = pd.concat([self.GB_dataset_1y,netcdf2dataframe.merge_df(self, self.local_data_set)],sort=False)
-                            self.local_data_set = list()
-
-                    # Check End of Year :> goto dataframe_format(self.merge_df())
-                    if (control_end_year[idx] == False and temp_month == 12):
-                        list_control_end_year       = list(control_end_year)
-                        list_control_end_year[idx]  = True
-                        control_end_year            = tuple(list_control_end_year)
-                    #print(control_end_year)
-
-                    if (control_end_year == control_true):
-                        ##print("done.")
-                        self.display("Converting ... ")
-                        if(isinstance(temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0], cftime._cftime.Datetime360Day)) :
-                            this_year = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].year
-                        else:
-                            this_year = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0].date().year
-
-                        if(self.load_topo == False):
-                            # if  self.load_topo    = True  :When Created Shapefile
-                            self.display("-- TOPO --")
-                            topology_control.load_topology(self,self.GB_dataset_1y)
-
-
-                        #self.GB_dataset_1y = netcdfCropArea.cropDomain(self, data=self.GB_dataset_1y)
-                        sort_lon = self.GB_climate_coordinates_name["lon"]
-                        sort_lat = self.GB_climate_coordinates_name["lat"]
-                        sort_tim = self.GB_climate_coordinates_name["time"]
-                        self.GB_dataset_1y.sort_values(by=[sort_lat,sort_lon,sort_tim], inplace=True, ascending = (False, True, True))
-
-                        grid_columns = [sort_lat, sort_lon]
-                        grid_points = self.GB_dataset_1y[grid_columns].dropna().drop_duplicates()
-                        grid_points = grid_points.sort_values(grid_columns, ascending=[False, True])
-                        if grid_points.empty:
-                            raise ValueError("No valid geographical grid coordinates found")
-                        lat_values = np.sort(grid_points[sort_lat].unique())
-                        lon_values = np.sort(grid_points[sort_lon].unique())
-                        self.resolution_raw_lat = float(np.median(np.diff(lat_values))) if len(lat_values) > 1 else 0.0
-                        self.resolution_raw_lon = float(np.median(np.diff(lon_values))) if len(lon_values) > 1 else 0.0
-                        self.GB_unique_lat = lat_values.tolist()
-                        self.GB_unique_lon = lon_values.tolist()
-                        latlon_tmp_convert = []
-                        topo_records = []
-                        for lat_value, lon_value in grid_points.itertuples(index=False, name=None):
-                            topo_value = topology_control.get_topo(self, lat_value, lon_value)
-                            if np.isfinite(topo_value):
-                                grid_no = nc2wth.num_of_grid(self, len(latlon_tmp_convert))
-                                latlon_tmp_convert.append([grid_no, lat_value, lon_value, grid_no, grid_no])
-                                topo_records.append([lat_value, lon_value, topo_value])
-                        self.latlon_convert = pd.DataFrame(
-                            latlon_tmp_convert,
-                            columns=["Grid_NO", "Latitude", "Longitude", "Input_FDD", "WSTA"]
-                        )
-                        if self.latlon_convert.empty:
-                            raise ValueError("No valid land grid cells were found")
-                        topo_lookup = {(la, lo): value for la, lo, value in topo_records}
-                        self.GB_dataset_1y["topo"] = [
-                            topo_lookup.get((la, lo), np.nan)
-                            for la, lo in self.GB_dataset_1y[[sort_lat, sort_lon]].itertuples(index=False, name=None)
-                        ]
-                        self.GB_dataset_1y = self.GB_dataset_1y.dropna(subset=["topo"])
-
-                        if(self.load_topo == False):
-                            self.load_topo    = True
-
-                            self._mkdir(self.GB_output_path+"/shp/")
-
-                            # ---------------------------------
-
-                            #Extent
-                            #99.2190170288085938,14.0640048980712891 : 100.3504028320312500,15.8129625320434570
-                            #lon_L = 99.2190170288086
-                            #lon_R = 100.3504028320312
-                            #lat_T = 15.812962532043457
-                            #lat_B = 14.064004898071289
-                            res_lat = (self.resolution_raw_lat/2)
-                            res_lon = (self.resolution_raw_lon/2)
-                            list_geometry = list()
-                            for inx, row in self.latlon_convert.iterrows():
-                                #print(row["Longitude"])
-                                lon_L = row["Longitude"] - res_lon
-                                lon_R = row["Longitude"] + res_lon
-                                lat_T = row["Latitude"] + res_lat
-                                lat_B = row["Latitude"] - res_lat
-
-                                #print("%s, %s, %s, %s"%(lon_L, lon_R,lat_T, lat_B))
-                                grid_polygon = [[lon_L, lat_T], [lon_R, lat_T], [lon_R, lat_B], [lon_L,lat_B], [lon_L, lat_T]]
-                                list_geometry.append(Polygon(grid_polygon))
-
-                            self.latlon_convert['geometry'] = list_geometry
-
-                            crs = 'epsg:4326'
-                            #gpd.GeoDataFrame(df, geometry=gpd.points_from_xy(x=df.lon, y=df.lat), crs = 'EPSG:4326')
-                            polygon = gpd.GeoDataFrame(self.latlon_convert, crs=crs, geometry=self.latlon_convert.geometry)
-
-                            polygon.to_file(filename=self.GB_output_path + "/shp" + '/referance_polygon.shp', driver="ESRI Shapefile")
-
-                            #p = self.GB_dataset_1y.loc['1972-01-01']
-                            #self.map_plot('xlon','xlat','topo',p)
-                            #plt.show()
-
-                        nc2wth.convert2wth(self,this_year)
-                        #print(self.tb_historical_global_T)
-                        #self.to_dssat()
-                        control_end_year    = control_false #(False,False,False,False,False)
-                        control_first_day   = control_false #(False,False,False,False,False)
-                        self.GB_dataset_1y       = list()
-                        self.display(" done.")
-
-
-    def merge_df(self,local_data_set):
-        local_dataset = pd.DataFrame(self.local_data_set[2]) 
-        for k, v in enumerate(self.GB_climate_variable_name.values()):
-            data_b_convert = self.convert_unit(v,self.local_data_set[k][[v]].to_numpy()) 
-            local_dataset[v] = data_b_convert     
-        return local_dataset
-        
-    def check_1_jan(self,df_DATASET):
-        temp_df = df_DATASET.to_dataframe()
-
-        # date_index  = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0]
-        date_index = temp_df.index.get_level_values(self.GB_climate_coordinates_name["time"])[0]
-        dd=0
-        mm=0
-        if(isinstance(date_index, cftime._cftime.Datetime360Day)) :
-            dd          = date_index.day
-            mm          = date_index.month
-        else :
-            dd          = date_index.date().day
-            mm          = date_index.date().month
-        if(dd == 1 and mm == 1):        
-            return True
-        else:
-            return False
-    
-    def check_year_exist(self,year):
-        df_year = self.file_process.loc[self.file_process["year"] == year]
-        if (len(df_year) == 0):
-            print("Year : %s not exist dataset !!"%(year))
-            return False
-        else:
-            print("Year : %s "%(year))
-            return True
-        
-class   netcdfCropArea(mainDefind):
-    def __init__(self):
-        mainDefind.__init__(self)  
-                
-    def mk_int(self,s):
-        if isinstance(s, str):
-            s = s.strip()        
-            return int(s) if s else 0
-        else:
-            return s
-    
-    def cropDomain(self, data,status="original",topo="") :
-        la1, la2, lo1, lo2 = self.GB_lonlatbox.values()
-        self.display(" -- crop domain")
-        
-        col_lat_name = self.GB_climate_coordinates_name["lat"]
-        col_lon_name = self.GB_climate_coordinates_name["lon"]
-        arr_LAT      = data[col_lat_name].to_numpy()
-        arr_LON      = data[col_lon_name].to_numpy()   
-        
-        if(status == "original"):  
-            col_lat_name = self.GB_climate_coordinates_name["lat"]
-            col_lon_name = self.GB_climate_coordinates_name["lon"]
-            
-        elif(status == "topo"): # global coordinate
-            col_lat_name = "lat"
-            col_lon_name = "lon"
-            data = topo
-        arr_LAT_max  = np.amax(arr_LAT)
-        arr_LAT_min  = np.amin(arr_LAT)
-        arr_LON_max  = np.amax(arr_LON)
-        arr_LON_min  = np.amin(arr_LON)   
-        
-        if(la1 == None or la2 == None or lo1 == None or lo2 == None):
-            la1         = float(arr_LAT_min)
-            la2         = float(arr_LAT_max)
-            lo1         = float(arr_LON_min)
-            lo2         = float(arr_LON_max)
-        else:
-            la1         = float(self.GB_lonlatbox["lat_min"])
-            la2         = float(self.GB_lonlatbox["lat_max"])
-            lo1         = float(self.GB_lonlatbox["lon_min"])
-            lo2         = float(self.GB_lonlatbox["lon_max"])
-        
-        if(la1 >= -90 and la1 <= 90 and la2 >= -90 and la2 <= 90 and la2 >= la1):
-            if(lo1 >= -180 and lo1 <= 180 and lo2 >= -180 and lo2 <= 180 and lo2 >= lo1 ):
-                if(la1 < arr_LAT_min or la1 > arr_LAT_max): 
-                    raise ValueError("!!! LAT1 out of area : %s Latitude(min, max):(%s, %s)" %(la1,arr_LAT_min,arr_LAT_max))
-                    
-                elif(la2 < arr_LAT_min or la2 > arr_LAT_max): 
-                    raise ValueError("!!! LAT2 out of area : %s Latitude(min, max):(%s, %s)" %(la2,arr_LAT_min,arr_LAT_max))
-                   
-                elif(lo1 < arr_LON_min or lo1 > arr_LON_max): 
-                    raise ValueError("!!! LON1 out of area : %s Longitude(min, max):(%s, %s)" %(lo1,arr_LON_min,arr_LON_max))
-                    
-                elif(lo2 < arr_LON_min or lo2 > arr_LON_max):
-                    raise ValueError("!!! LON2 out of area : %s Longitude(min, max):(%s, %s)" %(lo2,arr_LON_min,arr_LON_max))
-                  
-                else:
-                    self.display("-- select Area")
-                    self.display("la1=%s la2=%s, lo1=%s, lo2=%s" %(la1,la2,lo1,lo2))
-                    
-                    data = data.loc[(data[col_lat_name] >= la1) \
-                        &(data[col_lat_name] <= la2) \
-                            &(data[col_lon_name] >= lo1) \
-                                & (data[col_lon_name] <= lo2)]
-                    
-                    if (len(data) == 0):
-                        print("Please extend cooradinate becuse selected grid = 0")
-                    else:
-                        return data
-            else:
-                print("!!!")
-                print("LON1 : %s" %(lo1))
-                print("LON2 : %s" %(lo2))
-                print("* Please check range of longitude in degrees is -180 and 180 and must be LOT1 <= LON2")
-                print("** Longitude(min,max) = (%s,%s)"%(arr_LON_min,arr_LON_max))
-                print("!!!")
-                raise ValueError()
-        else:
-                print("!!!")
-                print("LAT1 : %s" %(la1))
-                print("LAT2 : %s" %(la2))
-                print("* Please check range of latitude in degrees is -90 and 90 and must be LAT1 <= LAT2")
-                print("** Latitude(min,max) = (%s,%s)"%(arr_LAT_min,arr_LAT_max))
-                print("!!!")
-                raise ValueError()
-
+### CLASS :: DSSAT weather file writer
 class nc2wth(mainDefind):
     def __init__(self):
         mainDefind.__init__(self)
@@ -1028,25 +278,12 @@ class nc2wth(mainDefind):
         return f
     
     def num_of_row_df1grid(self,inx):
-        #dd=0;mm=0;yy=0;YRD="";f_yy="";d_of_y=""
-
-        if(isinstance(inx, cftime._cftime.Datetime360Day)) :
-            dd              = inx.day 
-            mm              = inx.month
-            yy              = inx.year
-            f_yy            = str(yy)[0:4]
-            d_of_Y          = "%03d" %(inx.dayofyr)
-            YRD             = str(f_yy) + str(d_of_Y)
-            return YRD
+        # Keep source-calendar day-of-year (including noleap and 360_day).
+        if isinstance(inx, cftime.datetime):
+            day_of_year = inx.dayofyr
         else:
-            dd              = inx.date().day
-            mm              = inx.date().month
-            yy              = inx.date().year
-            f_yy            = str(yy)[0:4]#f_yy            = str(yy)[2:4]
-            d_of_Y          = "%03d" %(date(yy,mm,dd).timetuple().tm_yday)      # select date of year
-            YRD             = str(f_yy) + str(d_of_Y)  
-        
-            return YRD
+            day_of_year = inx.day_of_year if hasattr(inx, "day_of_year") else inx.timetuple().tm_yday
+        return f"{inx.year:04d}{day_of_year:03d}"
     
     
     
@@ -1057,17 +294,6 @@ class nc2wth(mainDefind):
         values = np.round(values, 1)
         return [f"{v:05.1f}" for v in values]
 
-
-    def clean_data_in_new_folder(self, folder):
-        for filename in os.listdir(folder):
-            file_path = os.path.join(folder, filename)
-            try:
-                if os.path.isfile(file_path) or os.path.islink(file_path):
-                    os.unlink(file_path)
-                elif os.path.isdir(file_path):
-                    shutil.rmtree(file_path)
-            except Exception as e:
-                print('Failed to delete %s. Reason: %s' % (file_path, e)) 
 
     def avg_Tmaxmin(self, Tmax, Tmin):
         tmax_values = np.asarray(Tmax, dtype=float)
@@ -1089,243 +315,220 @@ class nc2wth(mainDefind):
         folder = self.GB_output_path + Pout
         self._mkdir(self.GB_output_path + Pout)
         
-        if self.check_new_process == False :
-            self.check_new_process = True
-            nc2wth.clean_data_in_new_folder(self,folder)
-       
-        file_wth_name=""
-        # --- END setting
-        self.display(self.GB_dataset_1y) 
-        #self.GB_dataset_1y.to_csv("tmp.csv")       
+        workers = getattr(self, "workers", 1)
+        if workers > 1:
+            from .parallel import write_stations
+            write_stations(self, this_year, workers)
+        else:
+            lat = self.GB_climate_coordinates_name["lat"]
+            lon = self.GB_climate_coordinates_name["lon"]
+            data = self.GB_dataset_1y
+            indices = data.groupby([lat,lon],sort=False).indices
+            for station in tqdm(self.latlon_convert.to_dict("records")):
+                key = (station["Latitude"],station["Longitude"])
+                nc2wth._write_grid(self,this_year,station,data.iloc[indices[key]])
+
+    def _write_grid(self, this_year, latlon_convert, df1grid):
+        lat_data_1 = latlon_convert["Latitude"]
+        lon_data_1 = latlon_convert["Longitude"]
         
-        for inx, latlon_convert in tqdm(self.latlon_convert.iterrows(),total=(len(self.latlon_convert))):
-            lat_data_1 = latlon_convert["Latitude"]
-            lon_data_1 = latlon_convert["Longitude"]
-            
-            df1grid = self.GB_dataset_1y[(self.GB_dataset_1y[self.GB_climate_coordinates_name["lat"]] == lat_data_1) \
-            & (self.GB_dataset_1y[self.GB_climate_coordinates_name["lon"]] == lon_data_1)]
-            
-            ngrid           = latlon_convert["Grid_NO"]
-            IN              = ngrid[0:2]
-            SI              = ngrid[2:4]
-            topo_values = pd.to_numeric(
-                df1grid["topo"], errors="coerce"
-            ).dropna().unique()
-            
-            if len(topo_values) == 0:
-                raise ValueError(f"No valid elevation for grid {ngrid}")
-            
-            if len(topo_values) > 1:
+        ngrid           = latlon_convert["Grid_NO"]
+        IN              = ngrid[0:2]
+        SI              = ngrid[2:4]
+        topo_values = pd.to_numeric(
+            df1grid["topo"], errors="coerce"
+        ).dropna().unique()
+        
+        if len(topo_values) == 0:
+            raise ValueError(f"No valid elevation for grid {ngrid}")
+        
+        if len(topo_values) > 1:
+            raise ValueError(
+                f"Multiple elevations for grid {ngrid}: {topo_values}"
+            )
+        
+        elev = float(topo_values[0])
+        #print("lat = %s, lon = %s, elev = %s" %(lat,lon,elev))
+        # TAMP 
+        # T_max_year            = Monthly maximum average : [ max(Jan), max(Feb), ... , max(Dec) ] / 12
+        # T_min_year            = Monthly minimum average : [ min(Jan), min(Feb), ... , min(Dec) ] / 12
+        # average_max_min_year  = (T_max_year + T_min_year) / 2 
+        # TAMP                  = sum(average_max_min_year) / historical long-term
+        mock_tav = "tav?"
+        mock_amp = "amp?"
+        
+        if self.experiment_process in ("historical","force"):
+            T_mean_avg_year = np.nanmean(df1grid[self.GB_climate_variable_name["tmean"]].to_numpy())
+            if not np.isfinite(T_mean_avg_year):
+                raise ValueError("No valid annual temperature for station %s" % ngrid)
+            T_max           = df1grid[self.GB_climate_variable_name["tmax"]]
+            T_min           = df1grid[self.GB_climate_variable_name["tmin"]]
+            amp = nc2wth.avg_Tmaxmin(self,T_max,T_min)
+
+            if self.experiment_process == "force":
+                mock_tav, mock_amp = str(round(float(T_mean_avg_year),1)), str(round(amp,1))
+            grid_year = ngrid # + str(self.startYear)[2:4]
+        
+            if grid_year in self.TAV: 
+                self.TAV[grid_year] += T_mean_avg_year
+                self.TAMP[grid_year] += amp
+            else:
+                self.TAV[grid_year] = T_mean_avg_year
+                self.TAMP[grid_year] = amp
+        
+        elif self.experiment_process == "projection":
+            INSI_historical = self.tb_historical_global_T[
+                self.tb_historical_global_T["INSI"].astype(str).str.strip() == str(ngrid)
+            ]
+        
+            if INSI_historical.empty:
                 raise ValueError(
-                    f"Multiple elevations for grid {ngrid}: {topo_values}"
+                    f"Historical TAV/TAMP not found for grid {ngrid}"
                 )
-            
-            elev = float(topo_values[0])
-            #print("lat = %s, lon = %s, elev = %s" %(lat,lon,elev))
-            # TAMP 
-            # T_max_year            = Monthly maximum average : [ max(Jan), max(Feb), ... , max(Dec) ] / 12
-            # T_min_year            = Monthly minimum average : [ min(Jan), min(Feb), ... , min(Dec) ] / 12
-            # average_max_min_year  = (T_max_year + T_min_year) / 2 
-            # TAMP                  = sum(average_max_min_year) / historical long-term
-            mock_tav = "tav?"
-            mock_amp = "amp?"
-            
-            if (self.experiment_process == "historical"):
-                T_mean_avg_year = np.mean(df1grid[self.GB_climate_variable_name["tmean"]].to_numpy())        # annual average of T_mean daily
-                T_max           = df1grid[self.GB_climate_variable_name["tmax"]]
-                T_min           = df1grid[self.GB_climate_variable_name["tmin"]]
-                amp = nc2wth.avg_Tmaxmin(self,T_max,T_min)
+        
+            if len(INSI_historical) != 1:
+                raise ValueError(
+                    f"Duplicate historical TAV/TAMP records for grid {ngrid}"
+                )
+        
+            tav = float(INSI_historical["TAV"].iloc[0])
+            amp = float(INSI_historical["TAMP"].iloc[0])
+        
+            if not np.isfinite(tav) or not np.isfinite(amp):
+                raise ValueError(
+                    f"Invalid historical TAV/TAMP for grid {ngrid}"
+                )
+        
+            mock_tav = str(round(tav, 1))
+            mock_amp = str(round(amp, 1))
 
-                grid_year = ngrid # + str(self.startYear)[2:4]
-            
-                if grid_year in self.TAV: 
-                    self.TAV[grid_year] += T_mean_avg_year
-                    self.TAMP[grid_year] += amp
-                else:
-                    self.TAV[grid_year] = T_mean_avg_year
-                    self.TAMP[grid_year] = amp
-            
-            elif self.experiment_process == "projection":
-                INSI_historical = self.tb_historical_global_T[
-                    self.tb_historical_global_T["INSI"].astype(str).str.strip() == str(ngrid)
-                ]
-            
-                if INSI_historical.empty:
-                    raise ValueError(
-                        f"Historical TAV/TAMP not found for grid {ngrid}"
-                    )
-            
-                if len(INSI_historical) != 1:
-                    raise ValueError(
-                        f"Duplicate historical TAV/TAMP records for grid {ngrid}"
-                    )
-            
-                tav = float(INSI_historical["TAV"].iloc[0])
-                amp = float(INSI_historical["TAMP"].iloc[0])
-            
-                if not np.isfinite(tav) or not np.isfinite(amp):
-                    raise ValueError(
-                        f"Invalid historical TAV/TAMP for grid {ngrid}"
-                    )
-            
-                mock_tav = str(round(tav, 1))
-                mock_amp = str(round(amp, 1))
+        
+        # amp             = T_max_avg_year - T_min_avg_year     
 
+        tmht            = 2.0                                # m
+        wndht           = 2.0                                # m
+        
+        inx_df1grid     = [nc2wth.num_of_row_df1grid(self,i) for i in  df1grid.index.get_level_values(self.GB_climate_coordinates_name["time"])] 
+        
+        # Solve : Blank space first
+        # df_test_test = pd.DataFrame(inx_df1grid)
+        # string_repr = df_test_test.to_string(index=False,line_width=1000000)
+        # string_repr = '\n'.join([line.lstrip() for line in string_repr.split('\n')])
+        # print(string_repr)
+        # with open("test.WTH", 'w') as f:
+        #    f.write(string_repr)
+        
+        Pout = self.GB_model_detail['scenario'] +"_"+str(self.startYear)+"-"+str(self.endYear)+"/"
+        subfolder = self.GB_output_path + Pout
+        
+        post_name = "01"
+        if self.time_in_file == False:
+            post_name = "%02d" %(self.endYear - self.startYear + 1)
+            self.file_wth_name = ngrid + str(self.startYear)[2:4] + post_name + ".WTH"
+        
+        else:
+            subfolder = subfolder + str(this_year) +"/"
+            self._mkdir(subfolder)
+            self.file_wth_name = ngrid + str(this_year)[2:4] + post_name + ".WTH"
             
-            # amp             = T_max_avg_year - T_min_avg_year     
+            if self.experiment_process != "projection":
+                mock_tav = str(round(float(T_mean_avg_year),1))
+                mock_amp = str(round(amp,1))
 
-            tmht            = 2.0                                # m
-            wndht           = 2.0                                # m
-            
-            inx_df1grid     = [nc2wth.num_of_row_df1grid(self,i) for i in  df1grid.index.get_level_values(self.GB_climate_coordinates_name["time"])] 
-            
-            # Solve : Blank space first
-            # df_test_test = pd.DataFrame(inx_df1grid)
-            # string_repr = df_test_test.to_string(index=False,line_width=1000000)
-            # string_repr = '\n'.join([line.lstrip() for line in string_repr.split('\n')])
-            # print(string_repr)
-            # with open("test.WTH", 'w') as f:
-            #    f.write(string_repr)
-            
-            subfolder = self.GB_output_path + Pout
-            
-            post_name = "01"
-            if self.time_in_file == False:
-                post_name = "%02d" %(self.endYear - self.startYear + 1)
-                self.file_wth_name = ngrid + str(self.startYear)[2:4] + post_name + ".WTH"
-            
-            else:
-                subfolder = subfolder + str(this_year) +"/"
-                self._mkdir(subfolder)
-                self.file_wth_name = ngrid + str(this_year)[2:4] + post_name + ".WTH"
-                
-                T_mean_avg_year = np.mean(df1grid[self.GB_climate_variable_name["tmean"]].to_numpy())        # annual average of T_mean daily
-                T_max_avg_year  = np.mean(df1grid[self.GB_climate_variable_name["tmax"]].to_numpy())         # annual average of T_max daily
-                T_min_avg_year  = np.mean(df1grid[self.GB_climate_variable_name["tmin"]].to_numpy())  
-                
-                mock_tav = str(round(T_mean_avg_year,1))
-                mock_amp = str(round(nc2wth.avg_Tmaxmin(self, df1grid[self.GB_climate_variable_name["tmax"]], df1grid[self.GB_climate_variable_name["tmin"]]), 1))
-
-            
-            location_wth_file = subfolder + "/" +self.file_wth_name 
-            isExist = os.path.exists(location_wth_file)
-            
+        location_wth_file = subfolder + "/" +self.file_wth_name 
+        isExist = os.path.exists(location_wth_file)
+        
+        file_action = "w"
+        
+        if(isExist == True):
+            file_action = "a"
+            self.written_header = False
+        else:
             file_action = "w"
+            self.written_header = True
+        
+        self.file_wth_proc = open(location_wth_file, file_action) 
+        
+        self.display(self.file_wth_name)
+        
+        local_tmean     = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["tmean"]])
+        local_rain      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["rain"]])
+        local_tmax      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["tmax"]])
+        local_tmin      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["tmin"]])
+        local_rad       = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["rad"]])
+        
+        # **** local_pa        = df1grid[self.GB_climate_variable_name["pa"]]
+        local_rh        = df1grid[self.GB_climate_variable_name["rh"]]
+        local_wind      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["wind"]])
+    
+        
+        #AVP = [(6.11 * pow(10,(7.5*float(T))/(237.3+float(T))))*0.1 for T in local_tmean] * local_rh
+        # **** AVP = nc2wth.format_str_value(self,local_pa)            
+        RH2M = nc2wth.format_str_value(self,local_rh*100)  
+        # if <= 0 ; math.exp(46.494 - ( 6545.8/(float(T)+278)))/pow(float(T)+868,2)/1000
+        
+        ps = [(math.exp(34.494 - ( 4924.99/(float(T)+237.1)))/pow(float(T)+105,1.57)/1000) if float(T) != -99 and float(T) > -105 else np.nan for T in local_tmean] * local_rh
+        
+        T_dew = nc2wth.format_str_value(self,[(116.91+237.3*math.log(float(T)))/(16.78-math.log(float(T))) if np.isfinite(T) and T > 0 else -99 for T in ps]) 
+        
+        #=EXP(34.494 - ( 4924.99/(T+237.1)))/(T+105)^1.57
+        
+        #[ print(x) for x in inx_df1grid]
+        
+        df_wth_data = pd.DataFrame(
+            {"@  DATE":inx_df1grid,
+            "T2M" :local_tmean,  
+            "TMAX":local_tmax,
+            "TMIN":local_tmin,
+            "TDEW":T_dew,
+            "RH2M":RH2M,
+            "RAIN":local_rain,
+            "WIND":local_wind,
+            "SRAD":local_rad
+            #"AVP" :AVP                
+            })
+        self.display(df_wth_data)
+         
+        if(self.written_header == True):          
+            nc2wth.wth_header(self,ngrid)
+            nc2wth.secondLine(self,IN, SI, lat_data_1, lon_data_1, elev, mock_tav, mock_amp, tmht, wndht)  # (v?) = TAV, (p?) = TAMP
             
-            if(isExist == True):
-                file_action = "a"
-                self.written_header = False
+            
+        self.file_wth_proc.close()
+
+
+        with open(location_wth_file, 'a') as f:
+
+            if(self.written_header ==  True) :
+                string_repr = df_wth_data.to_string(index=False,header=True)
             else:
-                file_action = "w"
-                self.written_header = True
-            
-            self.file_wth_proc = open(location_wth_file, file_action) 
-            
-            self.display(self.file_wth_name)
-            
-            local_tmean     = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["tmean"]])
-            local_rain      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["rain"]])
-            local_tmax      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["tmax"]])
-            local_tmin      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["tmin"]])
-            local_rad       = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["rad"]])
-            
-            # **** local_pa        = df1grid[self.GB_climate_variable_name["pa"]]
-            local_rh        = df1grid[self.GB_climate_variable_name["rh"]]
-            local_wind      = nc2wth.format_str_value(self,df1grid[self.GB_climate_variable_name["wind"]])
-        
-            
-            #AVP = [(6.11 * pow(10,(7.5*float(T))/(237.3+float(T))))*0.1 for T in local_tmean] * local_rh
-            # **** AVP = nc2wth.format_str_value(self,local_pa)            
-            RH2M = nc2wth.format_str_value(self,local_rh*100)  
-            # if <= 0 ; math.exp(46.494 - ( 6545.8/(float(T)+278)))/pow(float(T)+868,2)/1000
-            
-            ps = [(math.exp(34.494 - ( 4924.99/(float(T)+237.1)))/pow(float(T)+105,1.57)/1000) for T in local_tmean] * local_rh
-            
-            T_dew = nc2wth.format_str_value(self,[(116.91+237.3*math.log(float(T)))/(16.78-math.log(float(T))) if np.isfinite(T) and T > 0 else -99 for T in ps]) 
-            
-            #=EXP(34.494 - ( 4924.99/(T+237.1)))/(T+105)^1.57
-            
-            #[ print(x) for x in inx_df1grid]
-            
-            df_wth_data = pd.DataFrame(
-                {"@  DATE":inx_df1grid,
-                "T2M" :local_tmean,  
-                "TMAX":local_tmax,
-                "TMIN":local_tmin,
-                "TDEW":T_dew,
-                "RH2M":RH2M,
-                "RAIN":local_rain,
-                "WIND":local_wind,
-                "SRAD":local_rad
-                #"AVP" :AVP                
-                })
-            self.display(df_wth_data)
-             
-            if(self.written_header == True):          
-                nc2wth.wth_header(self,ngrid)
-                nc2wth.secondLine(self,IN, SI, lat_data_1, lon_data_1, elev, mock_tav, mock_amp, tmht, wndht)  # (v?) = TAV, (p?) = TAMP
-                
-                
-            self.file_wth_proc.close()
-
-
-            with open(location_wth_file, 'a') as f:
-
-                if(self.written_header ==  True) :
-                    string_repr = df_wth_data.to_string(index=False,header=True)
+                f.write("\n")
+                string_repr = df_wth_data.to_string(index=False,header=False)
+                if(self.time_in_file == True):
+                    self.written_header = True
                 else:
-                    f.write("\n")
-                    string_repr = df_wth_data.to_string(index=False,header=False)
-                    if(self.time_in_file == True):
-                        self.written_header = True
-                    else:
-                        self.written_header = False
-                
-                string_repr = '\n'.join([line.lstrip() for line in string_repr.split('\n')])
-                f.write(string_repr)
-                
-                    
-        
+                    self.written_header = False
+            
+            string_repr = '\n'.join([line.lstrip() for line in string_repr.split('\n')])
+            f.write(string_repr)
+
+
 class topology_control(mainDefind):
     def __init__(self):
         mainDefind.__init__(self)
         
     def load_topology(self, climate_data=None):
-        lib_path = inspect.getfile(WTH)
-        topo_file = os.path.join(os.path.dirname(os.path.abspath(lib_path)), "topology", "topo_land.nc")
-        with xr.open_dataset(topo_file) as rcm:
-            bounds = tuple(self.GB_lonlatbox.values())
-            if all(value is None for value in bounds):
-                rcm_cropped = rcm
-            else:
-                if any(value is None for value in bounds):
-                    raise ValueError("Domain bounds must all be specified")
-                lat1, lat2, lon1, lon2 = bounds
-                mask = ((rcm["lat"] >= lat1) & (rcm["lat"] <= lat2) &
-                        (rcm["lon"] >= lon1) & (rcm["lon"] <= lon2))
-                rcm_cropped = rcm.where(mask, drop=True)
-            self.GB_data_topo = rcm_cropped.to_dataframe().reset_index()
-        if "topo" not in self.GB_data_topo:
-            raise ValueError("Topography file is missing variable 'topo'")
-        self.GB_data_topo = self.GB_data_topo.dropna(subset=["lat", "lon"])
+        from .topography import TopographyDatabase
+        from time import perf_counter
+        started = perf_counter()
+        data_path = getattr(self, "topography_path", None) or os.environ.get("WNETCDF2DSSAT_TOPOGRAPHY")
+        if data_path is None:
+            data_path = os.path.join(os.path.dirname(__file__), "topology", "etopo2022")
+        self._topography = TopographyDatabase(data_path, getattr(self, "land_fraction_threshold", 0.01))
+        self.topography_load_seconds = perf_counter() - started
 
     def get_topo(self, lat, lon):
-        if not hasattr(self, "_topo_tree"):
-            from scipy.spatial import cKDTree
-            topo = self.GB_data_topo
-            valid_coords = np.isfinite(topo["lat"].to_numpy(dtype=float)) & np.isfinite(topo["lon"].to_numpy(dtype=float))
-            topo = topo.loc[valid_coords].reset_index(drop=True)
-            if topo.empty:
-                return np.nan
-            self._topo_points = topo
-            self._topo_lon_scale = np.cos(np.deg2rad(float(topo["lat"].mean())))
-            points = np.column_stack((topo["lat"].to_numpy(dtype=float), topo["lon"].to_numpy(dtype=float) * self._topo_lon_scale))
-            self._topo_tree = cKDTree(points)
-        if not np.isfinite(lat) or not np.isfinite(lon):
-            return np.nan
-        _, nearest = self._topo_tree.query([float(lat), float(lon) * self._topo_lon_scale])
-        value = self._topo_points.iloc[int(nearest)]["topo"]
-        return float(value) if pd.notna(value) else np.nan
+        return self._topography.elevation(lat, lon)
 
     def nearestIDX(self,array, value):
         array   = np.asarray(array)
@@ -1338,6 +541,19 @@ class WTH(mainDefind):
     def __init__(self):
         mainDefind.__init__(self)
     # efine_climate_variable("tas","tasmax","tasmin","hurs","pr","sfcWind","rsds")
+    def define_topography(self, path=None, land_fraction_threshold=0.01, backend="global"):
+        if backend not in ("global", "etopo2022"):
+            raise ValueError("Only ETOPO 2022 is supported (global or etopo2022)")
+        if not 0 < float(land_fraction_threshold) <= 1:
+            raise ValueError("land_fraction_threshold must be in (0, 1]")
+        self.topography_path = path
+        self.land_fraction_threshold = float(land_fraction_threshold)
+        self.topography_backend = backend
+        self.load_topo = False
+        for name in ("_topography",):
+            if hasattr(self, name):
+                delattr(self, name)
+
     def define_climate_variable(self, 
                                 tas="",
                                 tasmax="",
@@ -1358,17 +574,12 @@ class WTH(mainDefind):
         if wind     != "" : self.GB_climate_variable_name["wind"]   = wind
         
     
-    def define_coordinates(self, x="lat", y="lon", t="time"):
-        if (x, y) == ("x", "y"):
-            self.GB_climate_coordinates_name = {"lat": "lat", "lon": "lon", "time": t}
-        else:
-            self.GB_climate_coordinates_name = {"lat": x, "lon": y, "time": t}
+    define_coordinates = _coordinates.define_coordinates
 
     def define_input_path(self, input_path=""):
         self.GB_input_path = input_path
     
-    def define_domain(self, la1=0, la2=0, lo1=0, lo2=0):
-        self.GB_lonlatbox = {"lat_min":la2, "lat_max":la1, "lon_min":lo1, "lon_max":lo2}
+    define_domain = _coordinates.define_domain
 
     def define_description(self, rcm_ver="", model="", scenario="" ):
         self.GB_model_detail = {"model-simulation":rcm_ver,"model-name":model,"scenario":scenario}
@@ -1382,78 +593,107 @@ class WTH(mainDefind):
     def define_reanalysis_variable(self, tas="t2m", tmax="tmax", tmin="tmin", pr="tp"):
         self.GB_OBS_variables_name = {"tas":tas, "tmax":tmax, "tmin":tmin,"pr":pr}
 
-    def bias_correction(self, bias_method = "quantile_mapping", n_quantiles=250, group="", kind="+"):
-        
-        self.GB_OBS_bias_status = True
-        self.GB_OBS_bias_option =  {"bias_method":bias_method, 
-                                    "n_quantiles":n_quantiles, 
-                                    "group":group,
-                                    "kind":kind} 
+    bias_correction = _bias_correction.bias_correction
+
     def topo(self):
-        topology_control.load_topology(self)  
+        topology_control.load_topology(self)
 
-    #ncObj.convert2dssat(output_path="DSSAT_output/",period="projection",start_year=2030,end_year=2060,single_year_file = False)
-    def convert2dssat(self,
-                      output_path="",
-                      period="", 
-                      start_year="",
-                      end_year="",
-                      single_year_file = False,
-                      ):
-        
-        self.GB_output_path = output_path+"/"+self.GB_model_detail['model-name']+"/"
-        
-        experiment_check=["historical","projection","force"]
-        experiment = period
-        self.GB_experiment = experiment
-        if experiment not in experiment_check :
-            raise ValueError("Experiment input Error!!")
-            
-        else:
-            self.experiment_process = experiment
+    ### METHOD :: Convert monthly NetCDF by year and write DSSAT station files
+    def convert2dssat(self, output_path="", period="", start_year="", end_year="",
+                      single_year_file=False, workers=1, qc=False):
+        from .parallel import validate_workers
+        from . import climate_input
+        from .quality_control import QC
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from time import perf_counter
 
-        if experiment == "projection" :
-            self.tb_historical_global_T = pd.read_csv(self.GB_output_path + "historical_TAV_table.csv",dtype={'INSI' : str})
-            print("check file table Tav (histotical first)")
-        
-        t1_start = process_time() 
-        self._mkdir(self.GB_output_path)
-        self.time_in_file   = single_year_file    
-        self.startYear      = start_year
-        self.endYear        = end_year
-        self.GB_startYear      = start_year
-        self.GB_endYear        = end_year
+        started = perf_counter()
+        self.workers = validate_workers(workers)
+        if not isinstance(start_year,int) or not isinstance(end_year,int):
+            raise ValueError("Supply integer start_year and end_year")
+        for name in ("model-name","scenario"):
+            label = self.GB_model_detail[name]
+            if not label or Path(label).name != label or label in (".",".."):
+                raise ValueError("Invalid model or scenario name")
+        names = list(self.GB_climate_variable_name.values())
+        if len(set(names)) != len(names) or any(Path(v).name != v or v in (".","..") for v in names):
+            raise ValueError("Use distinct climate variable names")
+        if period not in ("historical","projection","force") or not output_path:
+            raise ValueError("Specify output_path and period")
+        if not self.GB_input_path or start_year > end_year:
+            raise ValueError("Check the input folder and year range")
+        required = {"rain","tmean","tmax","tmin","rh","rad","wind"}
+        if required.difference(self.GB_climate_variable_name):
+            raise ValueError("Missing variables: %s" % required.difference(self.GB_climate_variable_name))
+        self.startYear = self.GB_startYear = start_year
+        self.endYear   = self.GB_endYear   = end_year
+        self.experiment_process = self.GB_experiment = period
+        self.time_in_file = single_year_file
+        self.GB_calendar  = None
+        self.load_topo    = False
+        self.TAV, self.TAMP = {}, {}
+        self.qc_report = []
+        root   = Path(output_path) / self.GB_model_detail["model-name"]
+        folder = root / ("%s_%s-%s" % (self.GB_model_detail["scenario"],start_year,end_year))
+        self.GB_output_path = str(root) + os.sep
+        if folder.exists() and any(folder.iterdir()):
+            raise FileExistsError("Choose an empty run folder: %s" % folder)
+        root.mkdir(parents=True,exist_ok=True)
+        table = root / "historical_TAV_table.csv"
+        if period == "projection":
+            self.tb_historical_global_T = pd.read_csv(table,dtype={"INSI":str})
+        if period == "historical" and table.exists():
+            raise FileExistsError("Use a new output folder to preserve %s" % table)
+        print("Checking monthly files", start_year, end_year, flush=True)
+        files = climate_input.get_file_list(self,start_year,end_year)
+        with TemporaryDirectory(dir=root) as work:
+            adjusted = {}
+            if self.GB_OBS_bias_status:
+                adjusted = _bias_correction.prepare(self,files,Path(work))
+            offset = 0
+            for year in range(start_year,end_year+1):
+                print("Convert", year, self.GB_calendar, "workers", self.workers, flush=True)
+                frames = []
+                for month in range(1,13):
+                    values = {}
+                    for var in self.GB_climate_variable_name.values():
+                        dates, data = climate_input.read_month(self,files[var,year,month],var)
+                        if var in adjusted:
+                            data = adjusted[var][offset:offset+len(dates)]
+                        values[var] = self.convert_unit(var,data.ravel())
+                    offset += len(dates)
+                    ref  = self.latlon_convert
+                    name = self.GB_climate_coordinates_name
+                    values[name["lat"]] = np.tile(ref.Latitude.values,len(dates))
+                    values[name["lon"]] = np.tile(ref.Longitude.values,len(dates))
+                    values["topo"] = np.tile(self.GB_elevation,len(dates))
+                    index = pd.Index(np.repeat(dates,len(ref)),name=name["time"])
+                    frames.append(pd.DataFrame(values,index=index))
+                self.GB_dataset_1y = pd.concat(frames)
+                frames.clear()
+                nc2wth.convert2wth(self,year)
+                self.GB_dataset_1y = pd.DataFrame()
+            adjusted.clear()
+        if period == "historical":
+            n = end_year-start_year+1
+            rows = []
+            for sid in self.TAV:
+                tav, amp = self.TAV[sid]/n, self.TAMP[sid]/n
+                rows.append((sid,tav,amp))
+                if not single_year_file:
+                    file = folder / ("%s%02d%02d.WTH" % (sid,start_year%100,n))
+                    text = file.read_text().replace("tav?",str(round(float(tav),1)))
+                    file.write_text(text.replace("amp?",str(round(float(amp),1))))
+            pd.DataFrame(rows,columns=["INSI","TAV","TAMP"]).to_csv(table)
+        if qc:
+            for year in (range(start_year,end_year+1) if single_year_file else [None]):
+                target = folder / str(year) if year else folder
+                check  = QC(self.GB_calendar,year or start_year,year or end_year)
+                result = check.check_directory(target,target/"quality_control.csv")
+                if result["files"] != len(self.latlon_convert):
+                    raise ValueError("Unexpected WTH file count")
+                self.qc_report.append(result)
+                print("QC",result,flush=True)
+        print("Processed in seconds:",perf_counter()-started)
 
-        self.display(print("Start"))
-        main_folder_path = "input_preprocess"
-        excluded_folders = ["file_merge"]
-        
-        try:
-            # Iterate through the contents of the main folder
-            for item in os.listdir(main_folder_path):
-                item_path = os.path.join(main_folder_path, item)
-                if item not in excluded_folders:
-                    if os.path.isdir(item_path):
-                        # Remove the folder and its contents
-                        shutil.rmtree(item_path)
-                    else:
-                        # Remove files directly
-                        os.remove(item_path)
-            #print(f"Selected contents of '{main_folder_path}' have been removed, excluding {excluded_folders}.")
-        except Exception as e:
-            print(f"Error: {e}")
-            
-        
-            
-        getFileProcess.get_file_list(self,start_year,end_year) 
-        #print(self.GB_list_file_process)
-        
-        
-        netcdf2dataframe.dataframe_format(self)
-        
-        t1_stop = process_time()
-        #print("\n\nElapsed time:", t1_stop, t1_start) 
-        print("\nProcessed in seconds:",t1_stop-t1_start) 
-        
-    
-        
